@@ -4,10 +4,11 @@ caller uses); a few load the module in-process to inject a deterministic fault a
 seam (_copy_blob, _install, _run_patch), standing in for a race no scenario can time.
 Every test works only in temp dirs.
 
-ROUNDSEAL_MODULE=<path> points the suite at another copy (a stub or a mutant) so the
-mutation runs can show each test turning red. 
-Round 2 adds the classes below TestApplyDiff; their docstrings cite the independent
-check's finding and mutant ids.
+ROUNDSEAL_MODULE=<path> points the suite at another copy (a stub or a deliberately broken
+copy) so a mutation run can show each test turning red.
+
+Temp dirs are created under a directory that is outside any git work tree (see make_tmp),
+so the results do not depend on where TMPDIR points. git must be on PATH for one test.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
-from typing import Callable, Dict, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODULE = os.environ.get("ROUNDSEAL_MODULE", os.path.join(HERE, "roundseal.py"))
@@ -41,7 +42,7 @@ def run(*args: str) -> Tuple[int, str]:
 
 
 def load_module():
-    """Input: none. Output: a fresh in-process copy of MODULE (stub or mutant included),
+    """Input: none. Output: a fresh in-process copy of MODULE (stub or deliberately broken copy included),
     so a test can replace one seam on it without touching any other test."""
     spec = importlib.util.spec_from_file_location("roundseal_under_test", MODULE)
     mod = importlib.util.module_from_spec(spec)
@@ -104,7 +105,7 @@ def spit(path: str, data, mode: str = "w") -> None:
 def write_seal_files(seal_dir: str, man: dict, sidecar: bool = True) -> str:
     """Input: seal dir, a manifest object, whether to rewrite the sidecar to match.
     Output: the new manifest's sha256. Used to tamper a manifest so that exactly ONE
-    check is left to refuse it (otherwise a mutant of that check hides behind another)."""
+    check is left to refuse it (otherwise removing that check would be hidden by another)."""
     os.makedirs(seal_dir, exist_ok=True)
     data = json.dumps(man, indent=2, sort_keys=True).encode("utf-8") + b"\n"
     digest = hashlib.sha256(data).hexdigest()
@@ -130,9 +131,46 @@ def edit_manifest(seal_dir: str, fn: Callable[[dict], None], sidecar: bool = Tru
     return write_seal_files(seal_dir, man, sidecar)
 
 
+def _inside_git_worktree(path: str) -> bool:
+    """Input: a directory. Output: True when it or an ancestor holds a '.git' entry."""
+    p = os.path.realpath(path)
+    while True:
+        if os.path.exists(os.path.join(p, ".git")):
+            return True
+        up = os.path.dirname(p)
+        if up == p:
+            return False
+        p = up
+
+
+def _pick_tmp_base() -> Optional[str]:
+    """Input: none. Output: a writable directory outside every git work tree, or None.
+    roundseal refuses `applydiff --out` inside a work tree and records git HEAD at seal
+    time, so tests that ran under a TMPDIR inside a repository would measure that setting
+    instead of the code. Candidates: the system temp dir, then /private/tmp, then /tmp."""
+    for cand in (tempfile.gettempdir(), "/private/tmp", "/tmp"):
+        if os.path.isdir(cand) and os.access(cand, os.W_OK) and not _inside_git_worktree(cand):
+            return os.path.realpath(cand)
+    return None
+
+
+TMP_BASE = _pick_tmp_base()
+
+
+def make_tmp(prefix: str) -> str:
+    """Input: a dir-name prefix. Output: a fresh temp dir under TMP_BASE. Skips the calling
+    test, with a message, when every candidate temp directory is inside a git work tree."""
+    if TMP_BASE is None:
+        raise unittest.SkipTest("no temp directory outside a git work tree is available "
+                                "(tried the system temp dir, /private/tmp and /tmp)")
+    return tempfile.mkdtemp(prefix=prefix, dir=TMP_BASE)
+
+
 def _measure_case_insensitive() -> bool:
-    """Input: none. Output: True when the temp volume folds case (APFS default here)."""
-    d = tempfile.mkdtemp(prefix="roundseal-case-")
+    """Input: none. Output: True when the temp volume folds case (APFS default)."""
+    if TMP_BASE is None:
+        return False
+    d = tempfile.mkdtemp(prefix="roundseal-case-", dir=TMP_BASE)
     try:
         open(os.path.join(d, "probe.txt"), "w").close()
         return os.path.exists(os.path.join(d, "PROBE.TXT"))
@@ -143,12 +181,12 @@ def _measure_case_insensitive() -> bool:
 CASE_INSENSITIVE = _measure_case_insensitive()
 
 
-class Round(unittest.TestCase):
-    """A small synthetic round: pre has a, b, c; the round edits a, deletes c and
+class SealFixture(unittest.TestCase):
+    """A small synthetic change set: pre has a, b, c; the change edits a, deletes c and
     creates n (given as an extra path). b is untouched."""
 
     def setUp(self) -> None:
-        self.tmp = tempfile.mkdtemp(prefix="roundseal-test-")
+        self.tmp = make_tmp("roundseal-test-")
         self.pre = os.path.join(self.tmp, "pre")
         self.root = os.path.join(self.tmp, "root")
         self.seal_dir = os.path.join(self.tmp, "seal")
@@ -175,18 +213,18 @@ class Round(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def do_seal(self) -> str:
-        """Seal the round; assert success; return output."""
+        """Seal the change set; assert success; return output."""
         rc, out = run("seal", "--root", self.root, "--pre", self.pre, "--out",
                       self.seal_dir, "sub/n.txt")
         self.assertEqual(rc, 0, out)
         return out
 
     def verify(self, *extra: str) -> Tuple[int, str]:
-        """Run verify on this round's root and seal."""
+        """Run verify on this root and seal."""
         return run("verify", "--root", self.root, "--seal", self.seal_dir, *extra)
 
     def reset_root_to_pre(self) -> None:
-        """Put root back in the pre state (the 11:08 reversal, in miniature)."""
+        """Put root back in the pre state (a silent reversal, in miniature)."""
         shutil.rmtree(self.root)
         shutil.copytree(self.pre, self.root)
         os.unlink(os.path.join(self.root, "SHA256SUMS"))
@@ -196,7 +234,7 @@ class Round(unittest.TestCase):
         return json.loads(slurp(os.path.join(self.seal_dir, "manifest.json")))
 
 
-class TestSealVerify(Round):
+class TestSealVerify(SealFixture):
     def test_untouched_tree_all_match_post(self) -> None:
         out = self.do_seal()
         self.assertIn("roundseal seal: 3 files", out)
@@ -230,7 +268,7 @@ class TestSealVerify(Round):
         self.assertNotEqual(rc, 0, out)
         self.assertIn("DRIFT       a.txt  (missing", out)
 
-    def test_reverted_round_is_match_pre(self) -> None:
+    def test_reverted_change_is_match_pre(self) -> None:
         self.do_seal()
         self.reset_root_to_pre()
         rc, out = self.verify()
@@ -283,7 +321,7 @@ class TestSealVerify(Round):
         self.assertIn("lists no files", out)
 
 
-class TestRestore(Round):
+class TestRestore(SealFixture):
     def test_dry_run_writes_nothing(self) -> None:
         self.do_seal()
         self.reset_root_to_pre()
@@ -341,23 +379,23 @@ class TestRestore(Round):
 
 class TestApplyDiff(unittest.TestCase):
     """A decoy 'real' file under a temp dir stands in for a real project path; the diff names it
-    by absolute path, exactly the shape of the round-7 diffs."""
+    by absolute path, the shape that makes a plain `patch` run touch the real tree."""
 
     def setUp(self) -> None:
-        self.tmp = tempfile.mkdtemp(prefix="roundseal-apply-")
+        self.tmp = make_tmp("roundseal-apply-")
         self.decoy_root = os.path.join(self.tmp, "decoy-real-tree")
         self.decoy = os.path.join(self.decoy_root, "pkg", "x.py")
         self.base = os.path.join(self.tmp, "base")
         self.out = os.path.join(self.tmp, "out")
         old, new = "a = 1\nb = 2\nc = 3\n", "a = 1\nb = 20\nc = 3\n"
         self.new = new
-        # The decoy already holds the POST state, as the real tree did at 11:08.
+        # The decoy already holds the POST state, as a real tree would after a first apply.
         write(self.decoy, new)
         write(os.path.join(self.base, "pkg", "x.py"), old)
         self.diff = os.path.join(self.tmp, "x.py.diff")
         spit(self.diff,
-             "--- pre/pkg/x.py\t2026-10-12 10:00:00\n"
-             "+++ %s\t2026-10-12 10:05:00\n"
+             "--- pre/pkg/x.py\t2000-01-01 10:00:00\n"
+             "+++ %s\t2000-01-01 10:05:00\n"
              "@@ -1,3 +1,3 @@\n a = 1\n-b = 2\n+b = 20\n c = 3\n" % self.decoy, "w")
         self.prefix = self.decoy_root + "/"
 
@@ -387,7 +425,7 @@ class TestApplyDiff(unittest.TestCase):
                       self.out, "--strip-prefix", self.prefix)
         self.assertEqual(rc, 0, out)
         before = snapshot(self.decoy_root, self.base, self.out)
-        # (a) the same diff on a base that already carries it: the 11:08 shape.
+        # (a) the same diff on a base that already carries it: the silent-reversal shape.
         out2 = os.path.join(self.tmp, "out2")
         rc, msg = run("applydiff", "--diff", self.diff, "--base", self.out, "--out", out2,
                       "--strip-prefix", self.prefix)
@@ -444,9 +482,9 @@ class TestApplyDiff(unittest.TestCase):
                       os.path.join(self.tmp, "o3"))
         self.assertEqual(rc, 2, out)
 
-    # ---- round 2: survivors MM, MI, MY and the case-variant target
+    # ---- patch-phase guards and the case-variant target
     def test_partial_delete_diff_refused(self) -> None:
-        """MM: a delete diff (+++ /dev/null) that leaves content is a failure."""
+        """A delete diff (+++ /dev/null) that leaves content is a failure."""
         d = os.path.join(self.tmp, "del.diff")
         spit(d, "--- pkg/x.py\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a = 1\n-b = 2\n", "w")
         write(os.path.join(self.out, "pkg", "x.py"), "a = 1\nb = 2\nc = 3\n")
@@ -457,8 +495,8 @@ class TestApplyDiff(unittest.TestCase):
         self.assertEqual(before, snapshot(self.out, self.base))
 
     def test_fuzz_zero_rejects_drifted_context(self) -> None:
-        """MI: a hunk whose first context line no longer matches is refused (patch would
-        place it with fuzz 1 or 2; measured on Apple patch 2.0-12u11)."""
+        """A hunk whose first context line no longer matches is refused (patch would
+        place it with fuzz 1 or 2; seen with Apple patch 2.0-12u11)."""
         write(os.path.join(self.base, "pkg", "y.txt"), "l1\nl2\nl3\nl4\nl5\nl6\nl7\n")
         d = os.path.join(self.tmp, "fz.diff")
         spit(d, "--- pkg/y.txt\n+++ pkg/y.txt\n@@ -2,5 +2,5 @@\n XX\n l3\n l4\n-l5\n+L5\n l6\n",
@@ -468,7 +506,7 @@ class TestApplyDiff(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.out, "pkg", "y.txt")), out)
 
     def test_patch_modifying_its_input_is_refused(self) -> None:
-        """MY: patch must never touch the --base copy; a seam fault proves the check runs."""
+        """patch must never touch the --base copy; a seam fault proves the check runs."""
         mod = load_module()
         real = mod._run_patch
 
@@ -497,12 +535,75 @@ class TestApplyDiff(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.out, "pkg", "x.py")), out)
 
 
-class TestSurvivors(Round):
-    """Round 2, RS2-3: one test per checker survivor in seal/verify/restore (MD, MG, MH,
-    MA, MB, ME, MO, MP, MX, MT); each fails under its mutant (proofs/mutations2.txt)."""
+    def test_non_utf8_diff_refused_not_traceback(self) -> None:
+        """A diff file with bytes that are not UTF-8 is refused (exit 2), one line."""
+        d = os.path.join(self.tmp, "bad.diff")
+        spit(d, b"--- pkg/x.py\n+++ pkg/x.py\n@@ -1 +1 @@\n-a = 1\n+a = \xff\xfe\n", "wb")
+        rc, out = run("applydiff", "--diff", d, "--base", self.base, "--out", self.out)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("diff file is not valid UTF-8", out)
+        self.assertNotIn("Traceback", out)
+        self.assertFalse(os.path.exists(self.out), out)
+
+    def test_strip_prefix_matches_whole_components_only(self) -> None:
+        """--strip-prefix /abs/pre must map /abs/pre/f.py but not /abs/prex/f.py. A decoy
+        base file x/f.py exists, so a plain string-prefix match would patch it, exit 0."""
+        write(os.path.join(self.base, "f.py"), "k = 1\n")
+        write(os.path.join(self.base, "x", "f.py"), "k = 1\n")
+        hunk = "@@ -1 +1 @@\n-k = 1\n+k = 2\n"
+        prefix = os.path.join(self.tmp, "abs", "pre")  # no trailing slash on purpose
+        near = os.path.join(self.tmp, "abs", "prex", "f.py")
+        d = os.path.join(self.tmp, "near.diff")
+        spit(d, "--- f.py\n+++ %s\n%s" % (near, hunk), "w")
+        before = snapshot(self.base)
+        rc, out = run("applydiff", "--diff", d, "--base", self.base, "--out", self.out,
+                      "--strip-prefix", prefix)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("absolute diff target refused", out)
+        self.assertFalse(os.path.exists(self.out), out)
+        self.assertEqual(before, snapshot(self.base))
+        # The same prefix still maps a path that is under it.
+        inside = os.path.join(prefix, "f.py")
+        d2 = os.path.join(self.tmp, "inside.diff")
+        spit(d2, "--- f.py\n+++ %s\n%s" % (inside, hunk), "w")
+        rc, out = run("applydiff", "--diff", d2, "--base", self.base, "--out", self.out,
+                      "--strip-prefix", prefix)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("MAP  %s  ->  f.py" % inside, out)
+        self.assertEqual(slurp(os.path.join(self.out, "f.py")), "k = 2\n")
+
+    def test_git_style_prefixes_refused_with_hint(self) -> None:
+        """a/ and b/ path prefixes are not stripped, so the diff names files the base does
+        not have; the refusal says how to make a usable diff."""
+        d = os.path.join(self.tmp, "ab.diff")
+        spit(d, "--- a/pkg/x.py\n+++ b/pkg/x.py\n@@ -1,3 +1,3 @@\n a = 1\n-b = 2\n+b = 20\n c = 3\n",
+             "w")
+        rc, out = run("applydiff", "--diff", d, "--base", self.base, "--out", self.out)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("base has no b/pkg/x.py to patch", out)
+        self.assertIn("git diff --no-prefix", out)
+        self.assertFalse(os.path.exists(self.out), out)
+
+    def test_out_file_keeps_base_file_mode(self) -> None:
+        """The written file takes the base file's permission bits, not a default."""
+        write(os.path.join(self.base, "tool.sh"), "echo a\n", 0o755)
+        write(os.path.join(self.base, "conf.ini"), "k=1\n", 0o640)
+        d = os.path.join(self.tmp, "modes.diff")
+        spit(d, "--- tool.sh\n+++ tool.sh\n@@ -1 +1 @@\n-echo a\n+echo b\n"
+                "--- conf.ini\n+++ conf.ini\n@@ -1 +1 @@\n-k=1\n+k=2\n", "w")
+        rc, out = run("applydiff", "--diff", d, "--base", self.base, "--out", self.out)
+        self.assertEqual(rc, 0, out)
+        for name, want in (("tool.sh", 0o755), ("conf.ini", 0o640)):
+            got = stat.S_IMODE(os.stat(os.path.join(self.out, name)).st_mode)
+            self.assertEqual(got, want, name)
+
+
+class TestSealRestoreGuards(SealFixture):
+    """One test per guard in seal, verify and restore; each guard is deleted in turn
+    (a mutation run, see the README) and the matching test must go red."""
 
     def test_symlink_at_sealed_path_is_drift(self) -> None:
-        """MD (B1): a symlink to an outside file holding the post bytes is not MATCH-POST."""
+        """A symlink to an outside file holding the post bytes is not MATCH-POST."""
         self.do_seal()
         p = os.path.join(self.root, "a.txt")
         shutil.copyfile(p, os.path.join(self.ext, "a.txt"))
@@ -513,7 +614,7 @@ class TestSurvivors(Round):
         self.assertIn("DRIFT       a.txt  (not a regular file", out)
 
     def test_directory_at_sealed_path_is_drift(self) -> None:
-        """MD (B4a): a directory where a file was sealed."""
+        """A directory where a file was sealed."""
         self.do_seal()
         os.unlink(os.path.join(self.root, "a.txt"))
         os.mkdir(os.path.join(self.root, "a.txt"))
@@ -522,7 +623,7 @@ class TestSurvivors(Round):
         self.assertIn("DRIFT       a.txt", out)
 
     def test_pre_copy_mismatch_refused(self) -> None:
-        """MG (E3): a pre copy edited after SHA256SUMS was written refuses the seal."""
+        """A pre copy edited after SHA256SUMS was written refuses the seal."""
         spit(os.path.join(self.pre, "a.txt"), "edited\n", "a")
         rc, out = run("seal", "--root", self.root, "--pre", self.pre, "--out",
                       self.seal_dir, "sub/n.txt")
@@ -531,7 +632,7 @@ class TestSurvivors(Round):
         self.assertFalse(os.path.exists(self.seal_dir))
 
     def test_nonempty_seal_dir_refused(self) -> None:
-        """MH (E4): an existing non-empty seal dir is never written into."""
+        """An existing non-empty seal dir is never written into."""
         write(os.path.join(self.seal_dir, "keep.txt"), "mine\n")
         before = snapshot(self.seal_dir)
         rc, out = run("seal", "--root", self.root, "--pre", self.pre, "--out",
@@ -541,7 +642,7 @@ class TestSurvivors(Round):
         self.assertEqual(before, snapshot(self.seal_dir))
 
     def test_seal_out_symlink_into_root_refused(self) -> None:
-        """MT (E2): a seal dir reached through a symlink that resolves inside root."""
+        """A seal dir reached through a symlink that resolves inside root."""
         link = os.path.join(self.tmp, "sneaky")
         os.symlink(self.root, link)
         rc, out = run("seal", "--root", self.root, "--pre", self.pre, "--out",
@@ -550,7 +651,7 @@ class TestSurvivors(Round):
         self.assertFalse(os.path.exists(os.path.join(self.root, "seal")))
 
     def test_failed_reverify_exits_nonzero(self) -> None:
-        """MA: restore must return the re-verify's result. Fault: the installed file is
+        """restore must return the re-verify's result. Fault: the installed file is
         changed right after its rename, so the re-verify deterministically finds DRIFT."""
         self.do_seal()
         self.reset_root_to_pre()
@@ -569,7 +670,7 @@ class TestSurvivors(Round):
         self.assertIn("DRIFT       a.txt", out)
 
     def test_file_changed_between_plan_and_write_stops(self) -> None:
-        """MB: each file is re-checked just before its write. Fault: installing a.txt also
+        """Each file is re-checked just before its write. Fault: installing a.txt also
         plants another session's edit at sub/n.txt, which is planned later."""
         self.do_seal()
         self.reset_root_to_pre()
@@ -589,7 +690,7 @@ class TestSurvivors(Round):
         self.assertEqual(slurp(intruder), "another session\n")
 
     def test_copy_hashed_before_install(self) -> None:
-        """Round 2: a copy that does not hash to its blob is never installed."""
+        """A copy that does not hash to its blob is never installed."""
         self.do_seal()
         self.reset_root_to_pre()
         mod = load_module()
@@ -605,7 +706,7 @@ class TestSurvivors(Round):
         self.assertEqual([n for n in os.listdir(self.root) if n.startswith(".roundseal")], [])
 
     def test_restore_symlinked_parent_refused(self) -> None:
-        """ME (C3): root/sub a symlink to an outside dir; nothing is written outside."""
+        """root/sub a symlink to an outside dir; nothing is written outside."""
         self.do_seal()
         self.reset_root_to_pre()
         shutil.rmtree(os.path.join(self.root, "sub"))
@@ -620,7 +721,7 @@ class TestSurvivors(Round):
         self.assertEqual(before, snapshot(self.root, self.ext))
 
     def test_file_changed_while_sealing_refused(self) -> None:
-        """MX: the source is re-hashed after its blob copy. Fault: the copy seam edits
+        """The source is re-hashed after its blob copy. Fault: the copy seam edits
         the source right after copying it."""
         mod = load_module()
         real = mod._copy_blob
@@ -637,8 +738,8 @@ class TestSurvivors(Round):
         self.assertFalse(os.path.exists(os.path.join(self.seal_dir, "manifest.json")))
 
 
-class TestManifestTrust(Round):
-    """RS2-2: the manifest is not a trust root (B5a, B5b, B6, B7, B14, B15, MO, MP)."""
+class TestManifestTrust(SealFixture):
+    """The manifest is not a trust root: every field and blob is checked."""
 
     def test_sidecar_written_and_sha_printed(self) -> None:
         out = self.do_seal()
@@ -649,7 +750,7 @@ class TestManifestTrust(Round):
         self.assertEqual(self.manifest()["file_count"], 3)
         rc, out = self.verify()
         self.assertEqual(rc, 0, out)
-        self.assertIn("manifest sha256 %s (matches manifest.sha256" % digest, out)  # B15
+        self.assertIn("manifest sha256 %s (matches manifest.sha256" % digest, out)
         rc, out = run("restore", "--root", self.root, "--seal", self.seal_dir)
         self.assertIn("manifest sha256 %s" % digest, out)
 
@@ -678,7 +779,7 @@ class TestManifestTrust(Round):
         self.assertIn("no manifest.sha256", out)
 
     def test_post_hash_without_blob_refused(self) -> None:
-        """B5a: post_sha256 edited to a drifted file's sha, sidecar rewritten to match."""
+        """post_sha256 edited to a drifted file's sha, sidecar rewritten to match."""
         self.do_seal()
         p = os.path.join(self.root, "a.txt")
         spit(p, "drifted\n", "w")
@@ -694,7 +795,7 @@ class TestManifestTrust(Round):
         self.assertIn("blob missing or corrupt for a.txt", out)
 
     def test_corrupt_blob_refuses_verify(self) -> None:
-        """B6: a blob edited while the tree is untouched; verify refuses."""
+        """A blob edited while the tree is untouched; verify refuses."""
         self.do_seal()
         blob = os.path.join(self.seal_dir, "blobs", sha(os.path.join(self.root, "a.txt")))
         os.chmod(blob, 0o600)
@@ -721,12 +822,12 @@ class TestManifestTrust(Round):
         return self.verify()
 
     def test_mode_null_refused(self) -> None:
-        rc, out = self._bad_mode("null")  # B5b
+        rc, out = self._bad_mode("null")
         self.assertEqual(rc, 2, out)
         self.assertIn("bad mode for a.txt", out)
 
     def test_mode_missing_refused(self) -> None:
-        rc, out = self._bad_mode("missing")  # B14
+        rc, out = self._bad_mode("missing")
         self.assertEqual(rc, 2, out)
         self.assertIn("has no mode field", out)
 
@@ -736,7 +837,7 @@ class TestManifestTrust(Round):
         self.assertIn("bad mode for a.txt", out)
 
     def test_dropped_entry_refused_by_count(self) -> None:
-        """B7: an entry dropped, sidecar rewritten, recorded count left as sealed."""
+        """An entry dropped, sidecar rewritten, recorded count left as sealed."""
         self.do_seal()
         spit(os.path.join(self.root, "a.txt"), "drifted\n", "w")
         edit_manifest(self.seal_dir, lambda m: m["files"].pop(0))
@@ -769,7 +870,7 @@ class TestManifestTrust(Round):
         self.assertIn("and --expect-manifest-sha", out)
 
     def test_duplicate_path_refused(self) -> None:
-        """MO (B8): a path listed twice, sidecar and count rewritten to match."""
+        """A path listed twice, sidecar and count rewritten to match."""
         self.do_seal()
         edit_manifest(self.seal_dir, lambda m: m["files"].append(dict(m["files"][0])),
                       recount=True)
@@ -778,7 +879,7 @@ class TestManifestTrust(Round):
         self.assertIn("duplicate path in manifest: a.txt", out)
 
     def test_bad_post_hash_shape_refused(self) -> None:
-        """MP: a post hash that is neither 64 hex nor DELETED."""
+        """A post hash that is neither 64 hex nor DELETED."""
         self.do_seal()
 
         def fn(m):
@@ -799,11 +900,11 @@ class TestManifestTrust(Round):
         self.assertIn("non-canonical path", out)
 
 
-class TestClassifiedErrors(Round):
-    """RS2-4: errors are classified, never tracebacks (B4b, C6)."""
+class TestClassifiedErrors(SealFixture):
+    """Errors are classified, never tracebacks."""
 
     def test_parent_replaced_by_file_is_drift(self) -> None:
-        """B4b: root/sub (holding sealed sub/n.txt) is now a regular file."""
+        """root/sub (holding sealed sub/n.txt) is now a regular file."""
         self.do_seal()
         shutil.rmtree(os.path.join(self.root, "sub"))
         write(os.path.join(self.root, "sub"), "i am a file\n")
@@ -813,7 +914,7 @@ class TestClassifiedErrors(Round):
         self.assertNotIn("Traceback", out)
 
     def test_bad_manifest_restore_writes_nothing(self) -> None:
-        """C6: a hand-edited mode on the LAST file refuses before the first write."""
+        """A hand-edited mode on the LAST file refuses before the first write."""
         self.do_seal()
         self.reset_root_to_pre()
 
@@ -844,8 +945,8 @@ class TestClassifiedErrors(Round):
         self.assertEqual([n for n in os.listdir(self.root) if n.startswith(".roundseal")], [])
 
 
-class TestHardlinks(Round):
-    """RS2-5: hardlinks are recorded, reported and never written through (C4)."""
+class TestHardlinks(SealFixture):
+    """Hardlinks are recorded, reported and never written through."""
 
     def test_seal_records_nlink(self) -> None:
         os.link(os.path.join(self.root, "sub/n.txt"), os.path.join(self.ext, "n-link"))
@@ -863,7 +964,7 @@ class TestHardlinks(Round):
         self.assertIn("MATCH-POST  a.txt  (hardlinked: nlink 2, sealed 1)", out)
 
     def test_restore_refuses_chmod_through_hardlink(self) -> None:
-        """C4: MODE-DRIFT on a file hardlinked to an outside file."""
+        """MODE-DRIFT on a file hardlinked to an outside file."""
         self.do_seal()
         shared = os.path.join(self.ext, "shared.txt")
         os.link(os.path.join(self.root, "a.txt"), shared)
@@ -885,12 +986,12 @@ class TestHardlinks(Round):
 
 
 @unittest.skipUnless(CASE_INSENSITIVE, "temp volume is case-sensitive")
-class TestCaseInsensitiveVolume(Round):
-    """RS2-1 (E1, B3, E10, B8b): this machine's volumes fold case; identity and exact
+class TestCaseInsensitiveVolume(SealFixture):
+    """Case-insensitive volumes (APFS default) fold case; identity and exact
     on-disk spelling, not path strings, decide what a path names."""
 
     def test_seal_out_case_variant_of_root_refused(self) -> None:
-        """E1: --out t/ROOT/seal with --root t/root."""
+        """--out t/ROOT/seal with --root t/root."""
         variant = os.path.join(self.tmp, "ROOT", "seal")
         rc, out = run("seal", "--root", self.root, "--pre", self.pre, "--out", variant,
                       "sub/n.txt")
@@ -899,7 +1000,7 @@ class TestCaseInsensitiveVolume(Round):
         self.assertNotIn("seal", os.listdir(self.root))
 
     def test_case_rename_is_drift(self) -> None:
-        """B3: mv a.txt A.txt (via a temp name); verify DRIFT and restore refuses."""
+        """mv a.txt A.txt (via a temp name); verify DRIFT and restore refuses."""
         self.do_seal()
         os.rename(os.path.join(self.root, "a.txt"), os.path.join(self.root, "tmp-x"))
         os.rename(os.path.join(self.root, "tmp-x"), os.path.join(self.root, "A.txt"))
@@ -920,7 +1021,7 @@ class TestCaseInsensitiveVolume(Round):
         self.assertIn("DRIFT       sub/n.txt  (on-disk name 'SUB' differs", out)
 
     def test_extra_path_other_case_refused(self) -> None:
-        """E10: an extra path spelled SUB/N.TXT is refused, never recorded as spelled."""
+        """An extra path spelled SUB/N.TXT is refused, never recorded as spelled."""
         rc, out = run("seal", "--root", self.root, "--pre", self.pre, "--out",
                       self.seal_dir, "SUB/N.TXT")
         self.assertEqual(rc, 2, out)
@@ -928,7 +1029,7 @@ class TestCaseInsensitiveVolume(Round):
         self.assertFalse(os.path.exists(os.path.join(self.seal_dir, "manifest.json")))
 
     def test_case_variant_duplicate_in_manifest_refused(self) -> None:
-        """B8b/C5: a.txt and A.txt both listed (sidecar and count rewritten)."""
+        """a.txt and A.txt both listed (sidecar and count rewritten)."""
         self.do_seal()
 
         def fn(m):
@@ -939,6 +1040,178 @@ class TestCaseInsensitiveVolume(Round):
         rc, out = self.verify()
         self.assertEqual(rc, 2, out)
         self.assertIn("duplicate path in manifest: A.txt", out)
+
+
+class TestRootMustExist(SealFixture):
+    """verify and restore refuse a --root that is not an existing directory, instead of
+    reporting FAIL or creating the directory."""
+
+    def test_verify_missing_root_refused(self) -> None:
+        self.do_seal()
+        typo = os.path.join(self.tmp, "TYPO")
+        rc, out = run("verify", "--root", typo, "--seal", self.seal_dir)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("root is not a directory", out)
+        self.assertFalse(os.path.exists(typo))
+
+    def test_restore_missing_root_creates_nothing(self) -> None:
+        """A seal of new files only: against a missing root every file looks 'absent as
+        before', so without the check restore --apply would create the root and the files."""
+        self.reset_root_to_pre()
+        write(os.path.join(self.root, "sub/n.txt"), "november\n")
+        rc, out = run("seal", "--root", self.root, "--pre", self.pre, "--out",
+                      self.seal_dir, "sub/n.txt")
+        self.assertEqual(rc, 0, out)
+        typo = os.path.join(self.tmp, "TYPO")
+        rc, out = run("restore", "--root", typo, "--seal", self.seal_dir, "--apply")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("root is not a directory", out)
+        self.assertFalse(os.path.exists(typo), out)
+
+    def test_root_that_is_a_file_refused(self) -> None:
+        self.do_seal()
+        afile = os.path.join(self.tmp, "afile")
+        write(afile, "x\n")
+        for cmd in (("verify",), ("restore", "--apply")):
+            rc, out = run(cmd[0], "--root", afile, "--seal", self.seal_dir, *cmd[1:])
+            self.assertEqual(rc, 2, out)
+
+
+class TestInputGuards(SealFixture):
+    """Inputs that used to be able to crash or slip through: non-UTF-8 files, an empty
+    pre list, fold collisions and the --expect-manifest-sha format."""
+
+    def test_non_utf8_sha256sums_refused_not_traceback(self) -> None:
+        spit(os.path.join(self.pre, "SHA256SUMS"), b"\xff\xfe\n", "wb")
+        rc, out = run("seal", "--root", self.root, "--pre", self.pre, "--out",
+                      self.seal_dir, "sub/n.txt")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("SHA256SUMS is not valid UTF-8", out)
+        self.assertNotIn("Traceback", out)
+        self.assertFalse(os.path.exists(self.seal_dir))
+
+    def test_non_utf8_sidecar_refused_not_traceback(self) -> None:
+        self.do_seal()
+        side = os.path.join(self.seal_dir, "manifest.sha256")
+        os.chmod(side, 0o644)
+        spit(side, b"\xff\xfe\n", "wb")
+        rc, out = self.verify()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("malformed", out)
+        self.assertNotIn("Traceback", out)
+
+    def test_empty_sha256sums_refused(self) -> None:
+        """An extra path is given, so only the empty-list check can refuse this seal."""
+        for body in ("", "\n  \n"):
+            spit(os.path.join(self.pre, "SHA256SUMS"), body, "w")
+            rc, out = run("seal", "--root", self.root, "--pre", self.pre, "--out",
+                          self.seal_dir, "sub/n.txt")
+            self.assertEqual(rc, 2, out)
+            self.assertIn("lists no files", out)
+            self.assertFalse(os.path.exists(self.seal_dir))
+
+    def test_fold_collision_helper_refuses(self) -> None:
+        """Two spellings of one name cannot be reached through the CLI on a
+        case-insensitive volume, so the helper is called directly."""
+        mod = load_module()
+        mod._check_fold_collisions({"a.txt": {}, "b.txt": {}})  # no collision: no error
+        with self.assertRaises(mod.Refused) as cm:
+            mod._check_fold_collisions({"a.txt": {}, "A.txt": {}})
+        self.assertIn("two paths name one file", str(cm.exception))
+
+    def test_seal_runs_the_fold_collision_check(self) -> None:
+        """seal must call the helper: a stand-in that always refuses makes seal refuse."""
+        mod = load_module()
+
+        def always(entries):
+            raise mod.Refused("sentinel: collision check was called")
+        mod._check_fold_collisions = always
+        rc, out = call(mod, "seal", "--root", self.root, "--pre", self.pre, "--out",
+                       self.seal_dir, "sub/n.txt")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("sentinel", out)
+        self.assertFalse(os.path.exists(os.path.join(self.seal_dir, "manifest.json")))
+
+    def test_expect_sha_must_be_64_hex(self) -> None:
+        self.do_seal()
+        rc, out = self.verify("--expect-manifest-sha", "xyz")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("64 hex characters", out)
+        rc, out = run("restore", "--root", self.root, "--seal", self.seal_dir,
+                      "--expect-manifest-sha", "ab" * 31)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("64 hex characters", out)
+
+    def test_expect_sha_ignores_case_and_surrounding_space(self) -> None:
+        self.do_seal()
+        held = sha(os.path.join(self.seal_dir, "manifest.json"))
+        rc, out = self.verify("--expect-manifest-sha", "  " + held.upper() + " ")
+        self.assertEqual(rc, 0, out)
+
+
+class TestEntryFieldGuards(SealFixture):
+    """Each manifest field is validated on its own. The sidecar is rewritten to match the
+    edit, so the field check is the only thing left that can refuse the manifest."""
+
+    def _fresh(self) -> None:
+        """Start from a new fixture (for loops over several bad values)."""
+        self.tearDown()
+        self.setUp()
+
+    def _refuse(self, fn: Callable[[dict], None], text: str) -> None:
+        """Seal, apply fn to the manifest, and require verify and restore to refuse."""
+        self.do_seal()
+        edit_manifest(self.seal_dir, fn)
+        rc, out = self.verify()
+        self.assertEqual(rc, 2, out)
+        self.assertIn(text, out)
+        rc, out = run("restore", "--root", self.root, "--seal", self.seal_dir, "--apply")
+        self.assertEqual(rc, 2, out)
+
+    def _entry_edit(self, path: str, **fields) -> Callable[[dict], None]:
+        """Input: an entry path and field values. Output: an editor for edit_manifest."""
+        def fn(m):
+            for e in m["files"]:
+                if e["path"] == path:
+                    e.update(fields)
+        return fn
+
+    def test_bad_pre_hash_shape_refused(self) -> None:
+        for bad in ("zz", "ABSENTX", None, 7):
+            with self.subTest(bad=bad):
+                self._fresh()
+                self._refuse(self._entry_edit("a.txt", pre_sha256=bad),
+                             "bad pre_sha256 for a.txt")
+
+    def test_absent_before_and_deleted_after_refused(self) -> None:
+        """A new file (pre ABSENT) turned into 'deleted' names no file at all."""
+        self._refuse(self._entry_edit("sub/n.txt", post_sha256="DELETED", mode=None,
+                                      size=None, nlink=None),
+                     "ABSENT before and DELETED after")
+
+    def test_bad_nlink_refused(self) -> None:
+        for bad in (0, -1, "2", True, None, 1.5):
+            with self.subTest(bad=bad):
+                self._fresh()
+                self._refuse(self._entry_edit("a.txt", nlink=bad), "bad nlink for a.txt")
+
+    def test_bad_size_refused(self) -> None:
+        for bad in (-1, "5", True, None):
+            with self.subTest(bad=bad):
+                self._fresh()
+                self._refuse(self._entry_edit("a.txt", size=bad), "bad size for a.txt")
+
+    def test_size_that_disagrees_with_blob_refused(self) -> None:
+        """The size field is cross-checked against the blob it describes."""
+        self.do_seal()
+        size = {e["path"]: e["size"] for e in self.manifest()["files"]}["a.txt"]
+        self._fresh()
+        self._refuse(self._entry_edit("a.txt", size=size + 1),
+                     "blob missing or corrupt for a.txt")
+
+    def test_deleted_entry_with_extra_fields_refused(self) -> None:
+        self._refuse(self._entry_edit("c.txt", mode="0644"),
+                     "is DELETED but carries mode/size/nlink")
 
 
 if __name__ == "__main__":
