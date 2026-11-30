@@ -1,5 +1,7 @@
 # file-change-backup
 
+![tests](https://github.com/sagespence/file-change-backup/actions/workflows/test.yml/badge.svg)
+
 Seal a batch of file changes so it can be checked and put back by copy, never by
 replaying a patch.
 
