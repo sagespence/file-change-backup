@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "file-change-backup"
+version = "0.1.0"
+description = "Seal a batch of file changes so it can be checked and put back by copy"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Spencer Saxon" }]
+
+[project.scripts]
+file-change-backup = "file_change_backup_cli:main"
+
+[tool.setuptools]
+py-modules = ["file_change_backup_cli", "file-change-backup"]
+

@@ -42,6 +42,8 @@ python3 file-change-backup.py --help
 
 It is a single script with no packages to install.
 
+Or install it as a command: `pip install git+https://github.com/sagespence/file-change-backup`
+
 ## Quick start
 
 A real run in a throwaway directory (hashes and the timestamp will differ on your machine;
