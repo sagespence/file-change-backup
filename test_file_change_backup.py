@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Tests for roundseal.py. Most tests drive the real CLI in a subprocess (the path a
+"""Tests for file-change-backup.py. Most tests drive the real CLI in a subprocess (the path a
 caller uses); a few load the module in-process to inject a deterministic fault at a named
 seam (_copy_blob, _install, _run_patch), standing in for a race no scenario can time.
 Every test works only in temp dirs.
 
-ROUNDSEAL_MODULE=<path> points the suite at another copy (a stub or a deliberately broken
+FILE_CHANGE_BACKUP_MODULE=<path> points the suite at another copy (a stub or a deliberately broken
 copy) so a mutation run can show each test turning red.
 
 Temp dirs are created under a directory that is outside any git work tree (see make_tmp),
@@ -31,7 +31,7 @@ import unittest
 from typing import Callable, Dict, Optional, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MODULE = os.environ.get("ROUNDSEAL_MODULE", os.path.join(HERE, "roundseal.py"))
+MODULE = os.environ.get("FILE_CHANGE_BACKUP_MODULE", os.path.join(HERE, "file-change-backup.py"))
 
 
 def run(*args: str) -> Tuple[int, str]:
@@ -44,7 +44,7 @@ def run(*args: str) -> Tuple[int, str]:
 def load_module():
     """Input: none. Output: a fresh in-process copy of MODULE (stub or deliberately broken copy included),
     so a test can replace one seam on it without touching any other test."""
-    spec = importlib.util.spec_from_file_location("roundseal_under_test", MODULE)
+    spec = importlib.util.spec_from_file_location("file_change_backup_under_test", MODULE)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -145,7 +145,7 @@ def _inside_git_worktree(path: str) -> bool:
 
 def _pick_tmp_base() -> Optional[str]:
     """Input: none. Output: a writable directory outside every git work tree, or None.
-    roundseal refuses `applydiff --out` inside a work tree and records git HEAD at seal
+    file-change-backup refuses `applydiff --out` inside a work tree and records git HEAD at seal
     time, so tests that ran under a TMPDIR inside a repository would measure that setting
     instead of the code. Candidates: the system temp dir, then /private/tmp, then /tmp."""
     for cand in (tempfile.gettempdir(), "/private/tmp", "/tmp"):
@@ -170,7 +170,7 @@ def _measure_case_insensitive() -> bool:
     """Input: none. Output: True when the temp volume folds case (APFS default)."""
     if TMP_BASE is None:
         return False
-    d = tempfile.mkdtemp(prefix="roundseal-case-", dir=TMP_BASE)
+    d = tempfile.mkdtemp(prefix="file-change-backup-case-", dir=TMP_BASE)
     try:
         open(os.path.join(d, "probe.txt"), "w").close()
         return os.path.exists(os.path.join(d, "PROBE.TXT"))
@@ -186,7 +186,7 @@ class SealFixture(unittest.TestCase):
     creates n (given as an extra path). b is untouched."""
 
     def setUp(self) -> None:
-        self.tmp = make_tmp("roundseal-test-")
+        self.tmp = make_tmp("file-change-backup-test-")
         self.pre = os.path.join(self.tmp, "pre")
         self.root = os.path.join(self.tmp, "root")
         self.seal_dir = os.path.join(self.tmp, "seal")
@@ -237,7 +237,7 @@ class SealFixture(unittest.TestCase):
 class TestSealVerify(SealFixture):
     def test_untouched_tree_all_match_post(self) -> None:
         out = self.do_seal()
-        self.assertIn("roundseal seal: 3 files", out)
+        self.assertIn("file-change-backup seal: 3 files", out)
         rc, out = self.verify()
         self.assertEqual(rc, 0, out)
         self.assertEqual(out.count("MATCH-POST  "), 3, out)
@@ -314,7 +314,7 @@ class TestSealVerify(SealFixture):
 
     def test_verify_empty_manifest_refused(self) -> None:
         # Sidecar and count written to match, so only the empty-list check can refuse.
-        write_seal_files(self.seal_dir, {"tool": "roundseal", "format": 2,
+        write_seal_files(self.seal_dir, {"tool": "file-change-backup", "format": 2,
                                          "file_count": 0, "files": []})
         rc, out = self.verify()
         self.assertEqual(rc, 2, out)
@@ -382,7 +382,7 @@ class TestApplyDiff(unittest.TestCase):
     by absolute path, the shape that makes a plain `patch` run touch the real tree."""
 
     def setUp(self) -> None:
-        self.tmp = make_tmp("roundseal-apply-")
+        self.tmp = make_tmp("file-change-backup-apply-")
         self.decoy_root = os.path.join(self.tmp, "decoy-real-tree")
         self.decoy = os.path.join(self.decoy_root, "pkg", "x.py")
         self.base = os.path.join(self.tmp, "base")
@@ -703,7 +703,7 @@ class TestSealRestoreGuards(SealFixture):
                        "--apply")
         self.assertEqual(rc, 1, out)
         self.assertEqual(slurp(os.path.join(self.root, "a.txt")), "alpha\none\n")
-        self.assertEqual([n for n in os.listdir(self.root) if n.startswith(".roundseal")], [])
+        self.assertEqual([n for n in os.listdir(self.root) if n.startswith(".file-change-backup")], [])
 
     def test_restore_symlinked_parent_refused(self) -> None:
         """root/sub a symlink to an outside dir; nothing is written outside."""
@@ -942,7 +942,7 @@ class TestClassifiedErrors(SealFixture):
                        "--apply")
         self.assertEqual(rc, 1, out)
         self.assertIn("STOPPED on an error while writing: PermissionError", out)
-        self.assertEqual([n for n in os.listdir(self.root) if n.startswith(".roundseal")], [])
+        self.assertEqual([n for n in os.listdir(self.root) if n.startswith(".file-change-backup")], [])
 
 
 class TestHardlinks(SealFixture):

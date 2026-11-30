@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""roundseal.py: fingerprint and seal a batch of file changes, so its files can be
+"""file-change-backup.py: fingerprint and seal a batch of file changes, so its files can be
 verified and restored by COPY, never by replaying a patch.
 
 BACKGROUND. Running `patch -p0 -s` over diffs whose `+++` lines name real files by absolute
@@ -439,7 +439,7 @@ def _write_manifest(root_r: str, pre_r: str, out_r: str, entries: Dict[str, dict
     """Input: resolved dirs and the entries. Output: the manifest dict plus
     '_manifest_sha256'; writes manifest.json and manifest.sha256 read-only."""
     files = [entries[k] for k in sorted(entries)]
-    manifest = {"tool": "roundseal", "format": FORMAT, "root": root_r, "pre": pre_r,
+    manifest = {"tool": "file-change-backup", "format": FORMAT, "root": root_r, "pre": pre_r,
                 "git_head": git_head(root_r), "sealed_at": now_stamp(),
                 "file_count": len(files), "files": files}
     data = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8") + b"\n"
@@ -544,8 +544,8 @@ def load_manifest(seal_dir: str, expect_sha: Optional[str] = None) -> Tuple[dict
         man = json.loads(data.decode("utf-8"))
     except ValueError as exc:
         raise Refused("manifest is not JSON: %s" % exc)
-    if not isinstance(man, dict) or man.get("tool") != "roundseal" or man.get("format") != FORMAT:
-        raise Refused("not a roundseal format-%d manifest" % FORMAT)
+    if not isinstance(man, dict) or man.get("tool") != "file-change-backup" or man.get("format") != FORMAT:
+        raise Refused("not a file-change-backup format-%d manifest" % FORMAT)
     files = man.get("files")
     if not isinstance(files, list) or not files:
         raise Refused("manifest lists no files; a verify over nothing is not a pass")
@@ -612,7 +612,7 @@ def verify(root: str, seal_dir: str, quiet: bool = False,
         raise Refused("root is not a directory: %s" % root)
     m, digest = load_manifest(seal_dir, expect_sha)
     if not quiet:
-        print("roundseal verify: " + _sha_note(digest, expect_sha))
+        print("file-change-backup verify: " + _sha_note(digest, expect_sha))
     rows = [(s, e["path"], d) for e in m["files"] for s, d in [classify(root, e)]]
     counts = {k: 0 for k in STATES}
     for s, p, d in rows:
@@ -621,7 +621,7 @@ def verify(root: str, seal_dir: str, quiet: bool = False,
             print("%-10s  %s%s" % (s, p, ("  (" + d + ")") if d else ""))
     ok = counts["MATCH-POST"] == len(rows)
     if not quiet:
-        print("roundseal verify: %d files: MATCH-POST %d, MATCH-PRE %d, DRIFT %d, "
+        print("file-change-backup verify: %d files: MATCH-POST %d, MATCH-PRE %d, DRIFT %d, "
               "MODE-DRIFT %d -> %s (manifest sha256 %s, seal %s, root %s)"
               % (len(rows), counts["MATCH-POST"], counts["MATCH-PRE"], counts["DRIFT"],
                  counts["MODE-DRIFT"], "PASS" if ok else "FAIL", digest, seal_dir, root))
@@ -671,7 +671,7 @@ def _apply_restore(root: str, seal_dir: str, plan: list) -> Optional[int]:
             before = classify(root, e)[0]
             st = path_state(root, e["path"])
             if before not in ("MATCH-PRE", "MODE-DRIFT") or (st.nlink or 1) > 1:
-                print("roundseal restore: STOPPED, %s changed since planning (%s)"
+                print("file-change-backup restore: STOPPED, %s changed since planning (%s)"
                       % (e["path"], before))
                 return EXIT_FAIL
             if act == "DELETE":
@@ -680,12 +680,12 @@ def _apply_restore(root: str, seal_dir: str, plan: list) -> Optional[int]:
                 os.chmod(path, int(e["mode"], 8))
             else:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
-                fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".roundseal-")
+                fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".file-change-backup-")
                 os.close(fd)
                 _copy_blob(os.path.join(seal_dir, "blobs", e["post_sha256"]), tmp)
                 if sha256_file(tmp) != e["post_sha256"]:  # never install wrong bytes
                     os.unlink(tmp)
-                    print("roundseal restore: STOPPED, copy of %s did not hash to its "
+                    print("file-change-backup restore: STOPPED, copy of %s did not hash to its "
                           "blob; not installed" % e["path"])
                     return EXIT_FAIL
                 os.chmod(tmp, int(e["mode"], 8))
@@ -694,7 +694,7 @@ def _apply_restore(root: str, seal_dir: str, plan: list) -> Optional[int]:
     except (OSError, ValueError) as exc:
         if tmp and os.path.lexists(tmp):
             os.unlink(tmp)
-        print("roundseal restore: STOPPED on an error while writing: %s: %s"
+        print("file-change-backup restore: STOPPED on an error while writing: %s: %s"
               % (exc.__class__.__name__, exc))
         return EXIT_FAIL
     return None
@@ -712,24 +712,24 @@ def restore(root: str, seal_dir: str, apply: bool, expect_sha: Optional[str] = N
     if not os.path.isdir(root):
         raise Refused("root is not a directory: %s" % root)
     m, digest = load_manifest(seal_dir, expect_sha)
-    print("roundseal restore: " + _sha_note(digest, expect_sha))
+    print("file-change-backup restore: " + _sha_note(digest, expect_sha))
     root = os.path.realpath(root)
     plan, drift = _plan_restore(root, m)
     if drift:
         for p, d in drift:
             print("DRIFT       %s  (%s)" % (p, d))
-        print("roundseal restore: REFUSED, %d file(s) in a third state; nothing written"
+        print("file-change-backup restore: REFUSED, %d file(s) in a third state; nothing written"
               % len(drift))
         return EXIT_REFUSED
     linked = _hardlinked(root, plan)
     if linked:
-        print("roundseal restore: REFUSED, hardlinked file(s) would be written through: "
+        print("file-change-backup restore: REFUSED, hardlinked file(s) would be written through: "
               "%s; nothing written" % ", ".join(linked))
         return EXIT_REFUSED
     for act, e in plan:
         print("%s %s  %s" % ("DOING" if apply else "WOULD", act, e["path"]))
     if not apply:
-        print("roundseal restore: dry run, %d action(s), nothing written; pass --apply"
+        print("file-change-backup restore: dry run, %d action(s), nothing written; pass --apply"
               % len(plan))
         return EXIT_OK
     failed = _apply_restore(root, seal_dir, plan)
@@ -910,14 +910,14 @@ def _patch_all(plan: List[dict], work: str) -> Optional[int]:
             open(orig, "wb").close()
         rc, res, msg = _run_patch(p["sec"]["text"], orig, work, n)
         if not p["creating"] and sha256_file(orig) != p["bsha"]:
-            print("roundseal applydiff: patch MODIFIED its input %s" % orig)
+            print("file-change-backup applydiff: patch MODIFIED its input %s" % orig)
             return EXIT_FAIL
         if rc != 0 or not os.path.isfile(res):
-            print("roundseal applydiff: FAILED on %s (patch rc %d), nothing written "
+            print("file-change-backup applydiff: FAILED on %s (patch rc %d), nothing written "
                   "to out:\n%s" % (p["rel"], rc, msg))
             return EXIT_FAIL
         if p["deleting"] and os.path.getsize(res) != 0:
-            print("roundseal applydiff: delete diff for %s left content" % p["rel"])
+            print("file-change-backup applydiff: delete diff for %s left content" % p["rel"])
             return EXIT_FAIL
         p["result"] = res
     return None
@@ -935,7 +935,7 @@ def _commit_applydiff(plan: List[dict]) -> None:
             print("DELETED  %s" % p["rel"])
             continue
         os.makedirs(os.path.dirname(p["opath"]), exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p["opath"]), prefix=".roundseal-")
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p["opath"]), prefix=".file-change-backup-")
         os.close(fd)
         shutil.copyfile(p["result"], tmp)
         os.chmod(tmp, p["bmode"] if p["bmode"] is not None else 0o644)
@@ -956,7 +956,7 @@ def applydiff(diffs: List[str], base: str, out: str, strip_prefix: Optional[str]
         raise Refused("--out is inside git work tree %s, which was not given "
                       "(--allow-worktree)" % wt)
     plan = _plan_applydiff(_read_sections(diffs), base_r, out_r, strip_prefix)
-    work = tempfile.mkdtemp(prefix="roundseal-applydiff-")
+    work = tempfile.mkdtemp(prefix="file-change-backup-applydiff-")
     try:
         failed = _patch_all(plan, work)
         if failed is not None:
@@ -964,7 +964,7 @@ def applydiff(diffs: List[str], base: str, out: str, strip_prefix: Optional[str]
         _commit_applydiff(plan)
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    print("roundseal applydiff: %d section(s) applied into %s" % (len(plan), out_r))
+    print("file-change-backup applydiff: %d section(s) applied into %s" % (len(plan), out_r))
     return EXIT_OK
 
 
@@ -973,7 +973,7 @@ def applydiff(diffs: List[str], base: str, out: str, strip_prefix: Optional[str]
 def main(argv: Optional[List[str]] = None) -> int:
     """Input: argv. Output: exit code (0 ok, 1 failed, 2 refused). Every error is
     printed as one classified line; no traceback reaches the caller."""
-    ap = argparse.ArgumentParser(prog="roundseal", description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(prog="file-change-backup", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("seal")
     s.add_argument("--root", required=True)
@@ -1002,7 +1002,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             for e in m["files"]:
                 print("SEALED  %s  pre %s  post %s" % (e["path"], e["pre_sha256"][:12],
                                                        e["post_sha256"][:12]))
-            print("roundseal seal: %d files, git HEAD %s, sealed_at %s, manifest sha256 %s "
+            print("file-change-backup seal: %d files, git HEAD %s, sealed_at %s, manifest sha256 %s "
                   "(also in %s; keep this value and pass it to verify and restore as "
                   "--expect-manifest-sha)"
                   % (len(m["files"]), m["git_head"], m["sealed_at"], m["_manifest_sha256"],
@@ -1014,10 +1014,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             return restore(ns.root, ns.seal, ns.apply, ns.expect_manifest_sha)
         return applydiff(ns.diff, ns.base, ns.out, ns.strip_prefix, ns.allow_worktree)
     except Refused as exc:
-        print("roundseal %s: REFUSED: %s" % (ns.cmd, exc))
+        print("file-change-backup %s: REFUSED: %s" % (ns.cmd, exc))
         return EXIT_REFUSED
     except OSError as exc:
-        print("roundseal %s: ERROR: %s: %s" % (ns.cmd, exc.__class__.__name__, exc))
+        print("file-change-backup %s: ERROR: %s: %s" % (ns.cmd, exc.__class__.__name__, exc))
         return EXIT_FAIL
 
 

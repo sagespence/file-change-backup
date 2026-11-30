@@ -1,9 +1,9 @@
-# roundseal
+# file-change-backup
 
 Seal a batch of file changes so it can be checked and put back by copy, never by
 replaying a patch.
 
-`roundseal` records the sha256 and mode of every changed file before and after, keeps a
+`file-change-backup` records the sha256 and mode of every changed file before and after, keeps a
 copy of each finished file, and later tells you per file whether the tree is still in the
 sealed state, back in the original state, or in some third state (someone else's edit).
 Restores copy the saved files back and refuse to touch anything in a third state.
@@ -30,13 +30,23 @@ silent reversal.
   also calls `git rev-parse HEAD` to record the commit when the root is a repository, and
   records an UNKNOWN note when it is not.
 
+## Install
+
+```bash
+git clone https://github.com/sagespence/file-change-backup.git
+cd file-change-backup
+python3 file-change-backup.py --help
+```
+
+It is a single script with no packages to install.
+
 ## Quick start
 
 A real run in a throwaway directory (hashes and the timestamp will differ on your machine;
 repeated manifest lines are trimmed from the later steps):
 
 ```bash
-D=/tmp/roundseal-demo
+D=/tmp/file-change-backup-demo
 mkdir -p $D/pre/src $D/work
 printf 'hello\n' > $D/pre/src/greet.txt
 printf 'keep me\n' > $D/pre/keep.txt
@@ -63,29 +73,29 @@ rm $D/work/old.txt
 printf 'brand new\n' > $D/work/new.txt
 
 # Seal. Edited and deleted files are found by comparing with pre; new files are named.
-python3 roundseal.py seal --root $D/work --pre $D/pre --out $D/seal new.txt
+python3 file-change-backup.py seal --root $D/work --pre $D/pre --out $D/seal new.txt
 ```
 
 ```
 SEALED  new.txt  pre ABSENT  post 2189cef37533
 SEALED  old.txt  pre 99bd588bcd6a  post DELETED
 SEALED  src/greet.txt  pre 5891b5b522d5  post 853ff93762a0
-roundseal seal: 3 files, git HEAD UNKNOWN (not a git work tree or no HEAD), sealed_at 2026-10-17T16:50:20-04:00, manifest sha256 a6066ccc2a1d5c3656a2146bc81e1b6da4b1f492ce33f5b05e092cdab727e5e3 (also in /private/tmp/roundseal-demo/seal/manifest.sha256; keep this value and pass it to verify and restore as --expect-manifest-sha)
+file-change-backup seal: 3 files, git HEAD UNKNOWN (not a git work tree or no HEAD), sealed_at 2026-11-30T10:18:46-05:00, manifest sha256 8608f5f70e07566b476ad644b667ffa906c731a0450c76c2411526efe02da64e (also in /private/tmp/file-change-backup-demo/seal/manifest.sha256; keep this value and pass it to verify and restore as --expect-manifest-sha)
 ```
 
 Keep the printed manifest sha256 somewhere the seal directory is not. Verify against it:
 
 ```bash
-H=a6066ccc2a1d5c3656a2146bc81e1b6da4b1f492ce33f5b05e092cdab727e5e3
-python3 roundseal.py verify --root $D/work --seal $D/seal --expect-manifest-sha $H
+H=8608f5f70e07566b476ad644b667ffa906c731a0450c76c2411526efe02da64e
+python3 file-change-backup.py verify --root $D/work --seal $D/seal --expect-manifest-sha $H
 ```
 
 ```
-roundseal verify: manifest sha256 a6066ccc... (matches manifest.sha256 and --expect-manifest-sha)
+file-change-backup verify: manifest sha256 8608f5f7... (matches manifest.sha256 and --expect-manifest-sha)
 MATCH-POST  new.txt
 MATCH-POST  old.txt  (absent as sealed)
 MATCH-POST  src/greet.txt
-roundseal verify: 3 files: MATCH-POST 3, MATCH-PRE 0, DRIFT 0, MODE-DRIFT 0 -> PASS (...)
+file-change-backup verify: 3 files: MATCH-POST 3, MATCH-PRE 0, DRIFT 0, MODE-DRIFT 0 -> PASS (...)
 ```
 
 Now suppose something puts the original files back (a tool replays the wrong patch, a
@@ -94,27 +104,27 @@ saved copies:
 
 ```bash
 cp $D/pre/src/greet.txt $D/work/src/greet.txt; cp $D/pre/old.txt $D/work/old.txt; rm $D/work/new.txt
-python3 roundseal.py verify  --root $D/work --seal $D/seal --expect-manifest-sha $H   # exit 1
-python3 roundseal.py restore --root $D/work --seal $D/seal --expect-manifest-sha $H           # dry run
-python3 roundseal.py restore --root $D/work --seal $D/seal --expect-manifest-sha $H --apply
+python3 file-change-backup.py verify  --root $D/work --seal $D/seal --expect-manifest-sha $H   # exit 1
+python3 file-change-backup.py restore --root $D/work --seal $D/seal --expect-manifest-sha $H           # dry run
+python3 file-change-backup.py restore --root $D/work --seal $D/seal --expect-manifest-sha $H --apply
 ```
 
 ```
 MATCH-PRE   new.txt  (absent before the change)
 MATCH-PRE   old.txt
 MATCH-PRE   src/greet.txt
-roundseal verify: 3 files: MATCH-POST 0, MATCH-PRE 3, DRIFT 0, MODE-DRIFT 0 -> FAIL (...)
+file-change-backup verify: 3 files: MATCH-POST 0, MATCH-PRE 3, DRIFT 0, MODE-DRIFT 0 -> FAIL (...)
 ...
 WOULD COPY  new.txt
 WOULD DELETE  old.txt
 WOULD COPY  src/greet.txt
-roundseal restore: dry run, 3 action(s), nothing written; pass --apply
+file-change-backup restore: dry run, 3 action(s), nothing written; pass --apply
 ...
 DOING COPY  new.txt
 DOING DELETE  old.txt
 DOING COPY  src/greet.txt
 ...
-roundseal verify: 3 files: MATCH-POST 3, MATCH-PRE 0, DRIFT 0, MODE-DRIFT 0 -> PASS (...)
+file-change-backup verify: 3 files: MATCH-POST 3, MATCH-PRE 0, DRIFT 0, MODE-DRIFT 0 -> PASS (...)
 ```
 
 `applydiff` applies diffs with explicit input and output files, so nothing can be silently
@@ -122,12 +132,12 @@ reversed and no real tree is touched:
 
 ```bash
 diff -u -L src/greet.txt -L src/greet.txt $D/pre/src/greet.txt <(printf 'hello, again\n') > $D/greet.diff
-python3 roundseal.py applydiff --diff $D/greet.diff --base $D/pre --out $D/patched
+python3 file-change-backup.py applydiff --diff $D/greet.diff --base $D/pre --out $D/patched
 ```
 
 ```
 APPLIED  src/greet.txt  sha256 aeac3c7989e787af3f62a1b932c47ac6afeaa79cf3281caf8a328ee055071fed
-roundseal applydiff: 1 section(s) applied into /private/tmp/roundseal-demo/patched
+file-change-backup applydiff: 1 section(s) applied into /private/tmp/file-change-backup-demo/patched
 ```
 
 ## Commands
@@ -136,21 +146,21 @@ roundseal applydiff: 1 section(s) applied into /private/tmp/roundseal-demo/patch
 # 1. Seal: record pre and post hashes of every file that differs from the pre copies,
 #    plus any new path you name, and keep a copy of each post file under <seal>/blobs/.
 #    It prints the manifest's sha256 and also writes it to <seal>/manifest.sha256.
-python3 roundseal.py seal --root <dir> --pre <pre folder with SHA256SUMS> --out <seal dir> [new/paths ...]
+python3 file-change-backup.py seal --root <dir> --pre <pre folder with SHA256SUMS> --out <seal dir> [new/paths ...]
 
 # 2. Verify (read-only): MATCH-POST, MATCH-PRE, DRIFT or MODE-DRIFT per file.
 #    Exit 0 only when every file is MATCH-POST.
-python3 roundseal.py verify --root <dir> --seal <seal dir> --expect-manifest-sha <sha256>
+python3 file-change-backup.py verify --root <dir> --seal <seal dir> --expect-manifest-sha <sha256>
 
 # 3. Restore: dry run by default. --apply copies blobs back only when every file is
 #    MATCH-PRE, MATCH-POST or MODE-DRIFT; one DRIFT file refuses the whole restore.
-python3 roundseal.py restore --root <dir> --seal <seal dir> --expect-manifest-sha <sha256> [--apply]
+python3 file-change-backup.py restore --root <dir> --seal <seal dir> --expect-manifest-sha <sha256> [--apply]
 
 # 4. Apply diffs safely into scratch: explicit input and output files, `patch -N -t -F 0 -o`,
 #    so an applied or reversed hunk is an error. Absolute targets are refused unless
 #    --strip-prefix maps them (the mapping is printed). --out inside a git work tree is
 #    refused unless that tree is named with --allow-worktree.
-python3 roundseal.py applydiff --diff a.diff [--diff b.diff] --base <pre copies> --out <scratch> [--strip-prefix /abs/prefix/]
+python3 file-change-backup.py applydiff --diff a.diff [--diff b.diff] --base <pre copies> --out <scratch> [--strip-prefix /abs/prefix/]
 ```
 
 ### The pre folder and SHA256SUMS
@@ -245,19 +255,19 @@ a case-sensitive one.
 ## Tests
 
 ```bash
-/usr/bin/python3 -B test_roundseal.py
+/usr/bin/python3 -B test_file_change_backup.py
 ```
 
 Needs `git` for one test. Temp directories are created under the system temp dir, or
 `/private/tmp` or `/tmp` if that is inside a git work tree, so the result does not depend
 on `TMPDIR`; if no candidate is outside a work tree the tests skip with a message saying so.
 
-`ROUNDSEAL_MODULE=/path/to/copy.py` runs the suite against another copy of the module. To
-check that a guard is really tested, copy `roundseal.py`, delete or weaken one guard in the
+`FILE_CHANGE_BACKUP_MODULE=/path/to/copy.py` runs the suite against another copy of the module. To
+check that a guard is really tested, copy `file-change-backup.py`, delete or weaken one guard in the
 copy, and run the suite against it: a test should go red.
 
 ```bash
-ROUNDSEAL_MODULE=/path/to/broken-copy.py /usr/bin/python3 -B test_roundseal.py
+FILE_CHANGE_BACKUP_MODULE=/path/to/broken-copy.py /usr/bin/python3 -B test_file_change_backup.py
 ```
 
 A few tests load the module in-process and replace one seam (`_copy_blob`, `_install`,
