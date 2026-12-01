@@ -13,6 +13,38 @@ Restores copy the saved files back and refuse to touch anything in a third state
 Stdlib only, Python 3.9 or newer. Exit codes: 0 ok, 1 checked and failed, 2 refused before
 acting.
 
+## What a refusal looks like
+
+A file is sealed, then someone else edits it. Restore will not overwrite an edit it did not
+make. Run from the repo folder:
+
+```bash
+D=$(mktemp -d /tmp/refusal.XXXX); mkdir $D/pre $D/work
+printf 'rate = 10\n' > $D/pre/config.txt
+(cd $D/pre && shasum -a 256 ./config.txt > SHA256SUMS)
+printf 'rate = 20\n' > $D/work/config.txt     # the change you want sealed
+python3 file-change-backup.py seal --root $D/work --pre $D/pre --out $D/seal
+H=$(awk '{print $1}' $D/seal/manifest.sha256) # in real use, keep this value outside the seal folder
+printf 'rate = 99\n' > $D/work/config.txt     # someone else's edit, made after the seal
+python3 file-change-backup.py restore --root $D/work --seal $D/seal --expect-manifest-sha $H --apply; echo "exit $?"
+cat $D/work/config.txt
+```
+
+Output from a real run (the folder name, timestamp and manifest sha256 will differ on your
+machine):
+
+```
+SEALED  config.txt  pre 2553981eb838  post 38f3fe21be35
+file-change-backup seal: 1 files, git HEAD UNKNOWN (not a git work tree or no HEAD), sealed_at 2026-12-01T12:56:01-05:00, manifest sha256 2a4559ba5fe5e1f0d922914e08ab2d2afd18d129501fec1deac3deeab6d47cfb (also in /private/tmp/refusal.4ywP/seal/manifest.sha256; keep this value and pass it to verify and restore as --expect-manifest-sha)
+file-change-backup restore: manifest sha256 2a4559ba5fe5e1f0d922914e08ab2d2afd18d129501fec1deac3deeab6d47cfb (matches manifest.sha256 and --expect-manifest-sha)
+DRIFT       config.txt  (sha 35c18b3287f4 matches neither pre nor post)
+file-change-backup restore: REFUSED, 1 file(s) in a third state; nothing written
+exit 2
+rate = 99
+```
+
+The other person's `rate = 99` is still there, and exit 2 means nothing was touched.
+
 ## Background
 
 Running `patch -p0 -s` over a set of diffs whose `+++` lines name real files by absolute
